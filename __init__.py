@@ -1,8 +1,9 @@
-"""ComfyUI-MLX-Audio: Native Apple Silicon MLX voice cloning, music, SFX, video foley, and audio mixing."""
+"""ComfyUI-MLX-Audio: Native Apple Silicon MLX voice cloning, music, SFX, video foley, stem separation, voice denoise, Whisper captions, and broadcast audio mixing."""
 
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 import tempfile
@@ -34,6 +35,22 @@ _SFX_MODELS = {
 
 _FOLEY_MODELS = {
     "HunyuanVideo-Foley XXL (8-bit MLX, 48kHz)": "mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit",
+}
+
+_SEPARATE_MODES = {
+    "Stem Split: Vocals + Instrumental (Mel-Band RoFormer, 44.1kHz)": "mlx-community/mel-roformer-kim-vocal-2-mlx",
+    "Voice Denoise / Isolate (DeepFilterNet v3, 48kHz)": "mlx-community/DeepFilterNet-mlx",
+}
+
+_STT_MODELS = {
+    "Whisper Large v3 Turbo (MLX)": "mlx-community/whisper-large-v3-turbo-asr-8bit",
+}
+
+_LUFS_TARGETS = {
+    "off": None,
+    "-14 LUFS (YouTube / Social / Web)": -14.0,
+    "-16 LUFS (Podcast / Mobile)": -16.0,
+    "-24 LKFS (TV / Broadcast)": -24.0,
 }
 
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
@@ -109,6 +126,18 @@ def _load_mlx_model(category: str, model_id: str) -> Any:
 
             model_id = snapshot_download(model_id)
         model = MossSoundEffectPipeline.from_pretrained(model_id)
+    elif category == "mel_roformer":
+        from mlx_audio.sts.models.mel_roformer import MelRoFormer
+
+        model = MelRoFormer.from_pretrained(model_id)
+    elif category == "deepfilternet":
+        from mlx_audio.sts.models.deepfilternet import DeepFilterNetModel
+
+        model = DeepFilterNetModel.from_pretrained(model_id)
+    elif category == "stt":
+        from mlx_audio.stt.utils import load_model
+
+        model = load_model(model_id)
     else:
         raise ValueError(f"Unknown MLX audio category: {category}")
 
@@ -683,6 +712,398 @@ class MLXVideoFoley(IO.ComfyNode):
         return IO.NodeOutput(comfy_audio)
 
 
+def _compute_duck_envelope(
+    sidechain: torch.Tensor,
+    sample_rate: int,
+    duck_db: float,
+    threshold_db: float,
+    release_ms: float,
+) -> torch.Tensor:
+    """Build a smooth per-sample linear gain curve in [duck_linear, 1.0] driven by sidechain speech."""
+    if duck_db >= 0.0 or sidechain.shape[-1] == 0:
+        return torch.ones((1, 1, sidechain.shape[-1]), dtype=torch.float32, device=sidechain.device)
+
+    mono = sidechain.abs().mean(dim=(0, 1))
+    hop = max(1, int(round(sample_rate * 0.01)))
+    win = max(hop, int(round(sample_rate * 0.03)))
+    pad = win // 2
+    padded = torch.nn.functional.pad(mono.unsqueeze(0).unsqueeze(0), (pad, pad), mode="reflect")
+    rms = torch.nn.functional.avg_pool1d(padded * padded, kernel_size=win, stride=hop).sqrt().squeeze(0).squeeze(0)
+
+    rms_np = rms.detach().cpu().numpy()
+    thresh_lin = 10.0 ** (threshold_db / 20.0)
+    duck_lin = 10.0 ** (duck_db / 20.0)
+    active = (rms_np > thresh_lin).astype(np.float32)
+
+    # 30ms lookahead so music starts dipping slightly before syllables hit
+    lookahead_frames = max(1, int(round(0.03 / (hop / sample_rate))))
+    if lookahead_frames > 0 and active.size > lookahead_frames:
+        shifted = np.zeros_like(active)
+        shifted[:-lookahead_frames] = active[lookahead_frames:]
+        active = np.maximum(active, shifted)
+
+    frame_dt = hop / float(sample_rate)
+    attack_coeff = math.exp(-frame_dt / 0.025)
+    release_coeff = math.exp(-frame_dt / max(0.02, release_ms / 1000.0))
+
+    env = np.ones_like(active, dtype=np.float32)
+    cur = 1.0
+    for i, is_active in enumerate(active):
+        target = duck_lin if is_active > 0.5 else 1.0
+        coeff = attack_coeff if target < cur else release_coeff
+        cur = coeff * cur + (1.0 - coeff) * target
+        env[i] = cur
+
+    env_t = torch.from_numpy(env).to(device=sidechain.device, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+    return torch.nn.functional.interpolate(env_t, size=sidechain.shape[-1], mode="linear", align_corners=False)
+
+
+def _apply_lufs_mastering(waveform: torch.Tensor, sample_rate: int, target_lufs: float | None, normalize: bool) -> torch.Tensor:
+    """Normalize integrated loudness to target_lufs (ITU-R BS.1770-4) with true-peak ceiling protection."""
+    out = waveform.to(torch.float32)
+    if target_lufs is not None and out.shape[-1] > 0:
+        import pyloudnorm as pyln
+
+        meter = pyln.Meter(sample_rate)
+        np_batch = out.detach().cpu().numpy()
+        mastered = []
+        for b in range(np_batch.shape[0]):
+            arr = np_batch[b].T  # (samples, channels)
+            # pyloudnorm requires >= 0.4s block; pad short clips temporarily for measurement
+            min_len = int(math.ceil(sample_rate * 0.45))
+            if arr.shape[0] < min_len:
+                pad_arr = np.pad(arr, ((0, min_len - arr.shape[0]), (0, 0)))
+                loudness = meter.integrated_loudness(pad_arr)
+            else:
+                loudness = meter.integrated_loudness(arr)
+            if math.isfinite(loudness) and loudness > -70.0:
+                gain_db = target_lufs - loudness
+                arr = arr * (10.0 ** (gain_db / 20.0))
+            # Soft true-peak ceiling at -1.0 dBTP (~0.891)
+            ceiling = 0.89125
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak > ceiling:
+                arr = np.tanh(arr / ceiling) * ceiling
+            mastered.append(arr.T)
+        out = torch.from_numpy(np.stack(mastered, axis=0)).to(device=waveform.device, dtype=torch.float32)
+    elif normalize:
+        peak = float(out.abs().max().item()) if out.numel() > 0 else 0.0
+        if peak > 0.95:
+            out = out * (0.95 / peak)
+    return out
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000.0)))
+    hours, rem = divmod(ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _build_srt(segments: list[dict[str, Any]], max_chars: int) -> str:
+    entries: list[str] = []
+    idx = 1
+    for seg in segments:
+        words = seg.get("words") or []
+        if words and max_chars > 0:
+            cur_words: list[str] = []
+            cur_start: float | None = None
+            cur_end = float(seg.get("end", 0.0))
+            for w in words:
+                token = str(w.get("word", "")).strip()
+                if not token:
+                    continue
+                w_start = float(w.get("start", seg.get("start", 0.0)))
+                w_end = float(w.get("end", w_start))
+                candidate = (" ".join(cur_words + [token])).strip()
+                if cur_words and len(candidate) > max_chars:
+                    s_t = cur_start if cur_start is not None else w_start
+                    e_t = cur_end if cur_end > s_t else max(w_start, s_t + 0.15)
+                    entries.append(
+                        f"{idx}\n{_format_srt_timestamp(s_t)} --> {_format_srt_timestamp(e_t)}\n{' '.join(cur_words)}"
+                    )
+                    idx += 1
+                    cur_words = [token]
+                    cur_start = max(w_start, e_t)
+                    cur_end = max(w_end, cur_start + 0.15)
+                else:
+                    if cur_start is None:
+                        cur_start = w_start
+                    cur_words.append(token)
+                    cur_end = max(cur_end, w_end)
+            if cur_words:
+                s_t = cur_start if cur_start is not None else float(seg.get("start", 0.0))
+                e_t = cur_end if cur_end > s_t else s_t + 0.15
+                entries.append(
+                    f"{idx}\n{_format_srt_timestamp(s_t)} --> {_format_srt_timestamp(e_t)}\n{' '.join(cur_words)}"
+                )
+                idx += 1
+        else:
+            text = str(seg.get("text", "")).strip()
+            if not text:
+                continue
+            entries.append(
+                f"{idx}\n{_format_srt_timestamp(float(seg.get('start', 0.0)))} --> {_format_srt_timestamp(float(seg.get('end', 0.0)))}\n{text}"
+            )
+            idx += 1
+    return "\n\n".join(entries) + ("\n" if entries else "")
+
+
+class MLXAudioSeparate(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MLXAudioSeparate",
+            display_name="MLX Stem Split & Voice Denoise",
+            category="audio/mlx",
+            description="Native Apple Silicon MLX vocal/instrumental stem separation (Mel-Band RoFormer 44.1kHz) and 48kHz speech denoising / voice isolation (DeepFilterNet v3).",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Combo.Input(
+                    "mode",
+                    options=list(_SEPARATE_MODES.keys()),
+                    default="Stem Split: Vocals + Instrumental (Mel-Band RoFormer, 44.1kHz)",
+                ),
+                IO.Boolean.Input(
+                    "unload_after",
+                    default=True,
+                    tooltip="Unload MLX model and clear Metal cache after processing.",
+                ),
+                IO.String.Input(
+                    "custom_model",
+                    default="",
+                    optional=True,
+                    tooltip="Optional HuggingFace repo ID or local path under models/.",
+                ),
+            ],
+            outputs=[
+                IO.Audio.Output(display_name="primary_vocals_or_clean"),
+                IO.Audio.Output(display_name="secondary_instrumental_or_noise"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        audio: dict[str, Any],
+        mode: str,
+        unload_after: bool,
+        custom_model: str = "",
+    ) -> IO.NodeOutput:
+        import mlx.core as mx
+
+        model_id = _resolve_model_target(mode, _SEPARATE_MODES, custom_model)
+        wav = audio["waveform"].to(torch.float32)
+        sr = int(audio["sample_rate"])
+        if wav.ndim == 2:
+            wav = wav.unsqueeze(0)
+        wav = wav[0]  # (C, T)
+
+        is_denoise = "DeepFilterNet" in mode or "deepfilternet" in model_id.lower()
+        try:
+            if is_denoise:
+                model = _load_mlx_model("deepfilternet", model_id)
+                target_sr = int(model.config.sample_rate)
+                if sr != target_sr:
+                    wav = comfy.audio.resample(wav.unsqueeze(0), sr, target_sr)[0]
+                ch_clean = []
+                ch_noise = []
+                for c in range(wav.shape[0]):
+                    orig = wav[c].detach().cpu().numpy().astype(np.float32)
+                    clean = np.asarray(model.enhance_array(orig), dtype=np.float32)
+                    min_len = min(orig.shape[0], clean.shape[0])
+                    ch_clean.append(clean[:min_len])
+                    ch_noise.append(orig[:min_len] - clean[:min_len])
+                primary = torch.from_numpy(np.stack(ch_clean, axis=0)).unsqueeze(0)
+                secondary = torch.from_numpy(np.stack(ch_noise, axis=0)).unsqueeze(0)
+                return IO.NodeOutput(
+                    {"waveform": primary, "sample_rate": target_sr},
+                    {"waveform": secondary, "sample_rate": target_sr},
+                )
+
+            model = _load_mlx_model("mel_roformer", model_id)
+            target_sr = int(getattr(model.config, "sample_rate", 44100))
+            if sr != target_sr:
+                wav = comfy.audio.resample(wav.unsqueeze(0), sr, target_sr)[0]
+            if wav.shape[0] == 1:
+                wav = wav.repeat(2, 1)
+            elif wav.shape[0] > 2:
+                wav = wav[:2]
+
+            orig_np = wav.detach().cpu().numpy().astype(np.float32)  # (2, T)
+            total_samples = orig_np.shape[1]
+            chunk_samples = int(target_sr * 8)
+            overlap_samples = int(target_sr * 2)
+            step_samples = max(1, chunk_samples - overlap_samples)
+
+            if total_samples <= chunk_samples:
+                x = mx.array(orig_np[None, :, :])
+                voc_np = np.asarray(model(x), dtype=np.float32)[0, :, :total_samples]
+            else:
+                out_acc = np.zeros((2, total_samples), dtype=np.float32)
+                weight_acc = np.zeros((1, total_samples), dtype=np.float32)
+                fade = np.ones((1, chunk_samples), dtype=np.float32)
+                ramp = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)
+                fade[:, :overlap_samples] = ramp
+                fade[:, -overlap_samples:] = ramp[::-1]
+
+                pos = 0
+                while pos < total_samples:
+                    end = min(total_samples, pos + chunk_samples)
+                    seg = orig_np[:, pos:end]
+                    valid_len = seg.shape[1]
+                    if valid_len < chunk_samples:
+                        seg = np.pad(seg, ((0, 0), (0, chunk_samples - valid_len)))
+                    pred = np.asarray(model(mx.array(seg[None, :, :])), dtype=np.float32)[0, :, :valid_len]
+
+                    w = fade[:, :valid_len].copy()
+                    if pos == 0:
+                        w[:, : min(overlap_samples, valid_len)] = 1.0
+                    if end >= total_samples:
+                        tail = min(overlap_samples, valid_len)
+                        w[:, valid_len - tail :] = 1.0
+
+                    out_acc[:, pos:end] += pred * w
+                    weight_acc[:, pos:end] += w
+                    if end >= total_samples:
+                        break
+                    pos += step_samples
+
+                voc_np = out_acc / np.maximum(weight_acc, 1e-6)
+
+            inst_np = orig_np - voc_np
+            primary = torch.from_numpy(voc_np).unsqueeze(0)
+            secondary = torch.from_numpy(inst_np).unsqueeze(0)
+            return IO.NodeOutput(
+                {"waveform": primary, "sample_rate": target_sr},
+                {"waveform": secondary, "sample_rate": target_sr},
+            )
+        finally:
+            if unload_after:
+                _unload_cached_models()
+            else:
+                mx.clear_cache()
+
+
+class MLXTranscribe(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MLXTranscribe",
+            display_name="MLX Whisper Transcribe & Captions",
+            category="audio/mlx",
+            description="Native Apple Silicon MLX Whisper transcription with word/segment timestamps, commercial SRT caption output, and JSON timing.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Combo.Input(
+                    "model",
+                    options=list(_STT_MODELS.keys()),
+                    default="Whisper Large v3 Turbo (MLX)",
+                ),
+                IO.String.Input(
+                    "language",
+                    default="auto",
+                    tooltip="Language code (e.g. en, es, fr, ja) or 'auto' to auto-detect.",
+                ),
+                IO.String.Input(
+                    "initial_prompt",
+                    default="",
+                    multiline=True,
+                    optional=True,
+                    tooltip="Optional brand names, product spellings, or context terms to guide Whisper.",
+                ),
+                IO.Int.Input(
+                    "max_chars_per_caption",
+                    default=42,
+                    min=12,
+                    max=120,
+                    step=2,
+                    tooltip="Maximum characters per SRT subtitle block (use 20-28 for vertical 9:16 social captions, 42 for 16:9).",
+                ),
+                IO.Boolean.Input(
+                    "unload_after",
+                    default=True,
+                    tooltip="Unload MLX model and clear Metal cache after transcription.",
+                ),
+                IO.String.Input(
+                    "custom_model",
+                    default="",
+                    optional=True,
+                    tooltip="Optional HuggingFace repo ID or local path under models/.",
+                ),
+            ],
+            outputs=[
+                IO.String.Output(display_name="text"),
+                IO.String.Output(display_name="srt"),
+                IO.String.Output(display_name="segments_json"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        audio: dict[str, Any],
+        model: str,
+        language: str,
+        max_chars_per_caption: int,
+        unload_after: bool,
+        initial_prompt: str = "",
+        custom_model: str = "",
+    ) -> IO.NodeOutput:
+        import mlx.core as mx
+
+        model_id = _resolve_model_target(model, _STT_MODELS, custom_model)
+        wav_path = _write_comfy_audio_to_temp_wav(audio)
+        try:
+            stt_model = _load_mlx_model("stt", model_id)
+            lang = (language or "").strip()
+            kwargs: dict[str, Any] = {
+                "return_timestamps": True,
+                "word_timestamps": True,
+                "verbose": False,
+            }
+            if lang and lang.lower() != "auto":
+                kwargs["language"] = lang
+            if initial_prompt and initial_prompt.strip():
+                kwargs["initial_prompt"] = initial_prompt.strip()
+
+            result = stt_model.generate(wav_path, **kwargs)
+            full_text = str(getattr(result, "text", "") or "").strip()
+            raw_segments = getattr(result, "segments", None) or []
+
+            clean_segments: list[dict[str, Any]] = []
+            for seg in raw_segments:
+                if isinstance(seg, dict):
+                    item: dict[str, Any] = {
+                        "start": round(float(seg.get("start", 0.0)), 3),
+                        "end": round(float(seg.get("end", 0.0)), 3),
+                        "text": str(seg.get("text", "")).strip(),
+                    }
+                    if seg.get("words"):
+                        item["words"] = [
+                            {
+                                "word": str(w.get("word", "")).strip(),
+                                "start": round(float(w.get("start", item["start"])), 3),
+                                "end": round(float(w.get("end", item["end"])), 3),
+                            }
+                            for w in seg["words"]
+                            if isinstance(w, dict) and str(w.get("word", "")).strip()
+                        ]
+                    clean_segments.append(item)
+
+            srt_text = _build_srt(clean_segments, max_chars_per_caption)
+            segments_json = json.dumps(clean_segments, indent=2, ensure_ascii=False)
+            return IO.NodeOutput(full_text, srt_text, segments_json)
+        finally:
+            if os.path.exists(wav_path):
+                os.remove(wav_path)
+            if unload_after:
+                _unload_cached_models()
+            else:
+                mx.clear_cache()
+
+
 class MLXAudioMix(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -690,7 +1111,7 @@ class MLXAudioMix(IO.ComfyNode):
             node_id="MLXAudioMix",
             display_name="Audio Mix (Two Tracks)",
             category="audio/mlx",
-            description="Mix two audio tracks with independent dB gain, track B start offset, length/loop mode, and anti-clip normalization. Gracefully passes through if one input track is silent/empty.",
+            description="Mix two audio tracks with independent dB gain, track B start offset, length/loop mode, optional voiceover auto-ducking, and broadcast LUFS mastering. Gracefully passes through if one input track is silent/empty.",
             inputs=[
                 IO.Audio.Input("audio_a", optional=True),
                 IO.Audio.Input("audio_b", optional=True),
@@ -712,7 +1133,41 @@ class MLXAudioMix(IO.ComfyNode):
                 IO.Boolean.Input(
                     "normalize",
                     default=True,
-                    tooltip="Scale down mix if peak exceeds 0.95 to prevent clipping.",
+                    tooltip="Scale down mix if peak exceeds 0.95 to prevent clipping (when master_lufs is off).",
+                ),
+                IO.Float.Input(
+                    "auto_duck_db",
+                    default=0.0,
+                    min=-30.0,
+                    max=0.0,
+                    step=0.5,
+                    optional=True,
+                    tooltip="Sidechain duck track B (music) whenever track A (voiceover) speaks. 0 = off; try -8.0 to -12.0 dB for commercials.",
+                ),
+                IO.Float.Input(
+                    "duck_threshold_db",
+                    default=-32.0,
+                    min=-60.0,
+                    max=-6.0,
+                    step=1.0,
+                    optional=True,
+                    tooltip="Track A RMS level (dBFS) above which track B ducks.",
+                ),
+                IO.Float.Input(
+                    "duck_release_ms",
+                    default=350.0,
+                    min=50.0,
+                    max=2000.0,
+                    step=25.0,
+                    optional=True,
+                    tooltip="How smoothly track B swells back up after voiceover pauses (ms).",
+                ),
+                IO.Combo.Input(
+                    "master_lufs",
+                    options=list(_LUFS_TARGETS.keys()),
+                    default="off",
+                    optional=True,
+                    tooltip="Integrated broadcast loudness mastering (ITU-R BS.1770-4) with -1.0 dBTP ceiling.",
                 ),
             ],
             outputs=[IO.Audio.Output()],
@@ -728,27 +1183,29 @@ class MLXAudioMix(IO.ComfyNode):
         normalize: bool,
         audio_a: dict[str, Any] | None = None,
         audio_b: dict[str, Any] | None = None,
+        auto_duck_db: float = 0.0,
+        duck_threshold_db: float = -32.0,
+        duck_release_ms: float = 350.0,
+        master_lufs: str = "off",
     ) -> IO.NodeOutput:
         has_a = audio_a is not None and audio_a["waveform"].shape[-1] > 0
         has_b = audio_b is not None and audio_b["waveform"].shape[-1] > 0
         if not has_a and not has_b:
             raise ValueError("MLXAudioMix requires at least one non-empty audio input.")
 
+        target_lufs = _LUFS_TARGETS.get(master_lufs, None)
+
         if not has_a:
+            sr = int(audio_b["sample_rate"])
             wav = audio_b["waveform"].to(torch.float32) * (10.0 ** (gain_b_db / 20.0))
-            if normalize:
-                peak = float(wav.abs().max().item())
-                if peak > 0.95:
-                    wav = wav * (0.95 / peak)
-            return IO.NodeOutput({"waveform": wav, "sample_rate": int(audio_b["sample_rate"])})
+            wav = _apply_lufs_mastering(wav, sr, target_lufs, normalize)
+            return IO.NodeOutput({"waveform": wav, "sample_rate": sr})
 
         if not has_b:
+            sr = int(audio_a["sample_rate"])
             wav = audio_a["waveform"].to(torch.float32) * (10.0 ** (gain_a_db / 20.0))
-            if normalize:
-                peak = float(wav.abs().max().item())
-                if peak > 0.95:
-                    wav = wav * (0.95 / peak)
-            return IO.NodeOutput({"waveform": wav, "sample_rate": int(audio_a["sample_rate"])})
+            wav = _apply_lufs_mastering(wav, sr, target_lufs, normalize)
+            return IO.NodeOutput({"waveform": wav, "sample_rate": sr})
 
         wav_a = audio_a["waveform"].to(torch.float32)
         wav_b = audio_b["waveform"].to(torch.float32)
@@ -797,19 +1254,28 @@ class MLXAudioMix(IO.ComfyNode):
         else:
             out_len = max(len_a, offset_samples + len_b)
 
-        mixed = torch.zeros((batch, channels, out_len), dtype=torch.float32, device=wav_a.device)
+        track_a_full = torch.zeros((batch, channels, out_len), dtype=torch.float32, device=wav_a.device)
         copy_a = min(len_a, out_len)
         if copy_a > 0:
-            mixed[..., :copy_a] += wav_a[..., :copy_a]
+            track_a_full[..., :copy_a] = wav_a[..., :copy_a]
 
+        track_b_full = torch.zeros((batch, channels, out_len), dtype=torch.float32, device=wav_a.device)
         if offset_samples < out_len and len_b > 0:
             copy_b = min(len_b, out_len - offset_samples)
-            mixed[..., offset_samples : offset_samples + copy_b] += wav_b[..., :copy_b]
+            track_b_full[..., offset_samples : offset_samples + copy_b] = wav_b[..., :copy_b]
 
-        if normalize:
-            peak = float(mixed.abs().max().item()) if mixed.numel() > 0 else 0.0
-            if peak > 0.95:
-                mixed = mixed * (0.95 / peak)
+        if auto_duck_db < 0.0:
+            duck_env = _compute_duck_envelope(
+                track_a_full,
+                sample_rate=target_sr,
+                duck_db=auto_duck_db,
+                threshold_db=duck_threshold_db,
+                release_ms=duck_release_ms,
+            )
+            track_b_full = track_b_full * duck_env
+
+        mixed = track_a_full + track_b_full
+        mixed = _apply_lufs_mastering(mixed, target_sr, target_lufs, normalize)
 
         return IO.NodeOutput({"waveform": mixed, "sample_rate": target_sr})
 
@@ -822,6 +1288,8 @@ class MLXAudioExtension(ComfyExtension):
             MLXMusicGenerate,
             MLXSoundEffects,
             MLXVideoFoley,
+            MLXAudioSeparate,
+            MLXTranscribe,
             MLXAudioMix,
         ]
 

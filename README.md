@@ -28,9 +28,19 @@ Switchable dropdown for native Apple Metal TTS and zero-shot voice cloning:
 - Runs **HunyuanVideo-Foley XXL (8-bit MLX, 48 kHz)** (`mlx-community/HunyuanVideo-Foley-XXL-mlx-8bit`) natively on Apple Metal via `mlx-audio`.
 - Reads input ComfyUI `VIDEO` frames with SigLIP2 + Synchformer + CLAP and generates frame-synchronized 48 kHz sound effects, automatically windowing & crossfading videos longer than 15s.
 
+### `MLX Stem Split & Voice Denoise` (`MLXAudioSeparate`)
+- **Stem Split: Vocals + Instrumental (Mel-Band RoFormer, 44.1kHz)** (`mlx-community/mel-roformer-kim-vocal-2-mlx`) — overlapping 8s chunked separation with 2s crossfade; outputs clean **Vocals** (`primary`) and **Instrumental** (`secondary`).
+- **Voice Denoise / Isolate (DeepFilterNet v3, 48kHz)** (`mlx-community/DeepFilterNet-mlx`) — removes background noise/hiss from recorded voiceovers before voice cloning or lipsync; outputs **Clean Speech** (`primary`) and **Removed Noise** (`secondary`).
+
+### `MLX Whisper Transcribe & Captions` (`MLXTranscribe`)
+- Runs **Whisper Large v3 Turbo (MLX)** (`mlx-community/whisper-large-v3-turbo-asr-8bit`) natively on Apple Metal.
+- Outputs plain `text` (also ideal for `MLXVoiceClone.ref_text`), word-wrapped commercial `.srt` subtitles (`max_chars_per_caption`), and structured `segments_json` word/segment timestamps.
+
 ### `Audio Mix (Two Tracks)` (`MLXAudioMix`)
 - Mixes any two ComfyUI `AUDIO` tracks (e.g., cloned voiceover + generated music, or original video dialogue + generated foley).
 - Independent dB gains (`gain_a_db`, `gain_b_db`), Track B start offset (`offset_b_seconds`), automatic resampling and mono-to-stereo matching, length/loop modes (`longest`, `match_a`, `shortest`, `loop_b_to_a`), anti-clip peak normalization, and graceful pass-through if one input track is silent/empty.
+- **Commercial Auto-Ducking (`auto_duck_db`)**: sidechain-ducks Track B (music bed) automatically whenever Track A (voiceover) speaks (`-8` to `-12 dB` recommended, 30ms lookahead + smooth `duck_release_ms` swell-back).
+- **Broadcast Loudness Mastering (`master_lufs`)**: ITU-R BS.1770-4 integrated LUFS normalization (`-14 LUFS` YouTube/Social/Web, `-16 LUFS` Podcast/Mobile, `-24 LKFS` TV/Broadcast) with `-1.0 dBTP` soft true-peak ceiling.
 
 ## Best-Practice Settings by Model
 
@@ -43,6 +53,9 @@ Switchable dropdown for native Apple Metal TTS and zero-shot voice cloning:
 | **MOSS-SoundEffect v2.0** | 48 kHz mono | Natural-language SFX description (materials, action, room acoustics, mic distance) | `steps`: `0` (auto = `60`; use `80–100` for max fidelity); `cfg_scale`: `0` (auto = `4.0`); `duration`: `1–30s` | — |
 | **Stable Audio 3 Medium** | 44.1 kHz stereo | Freesound-style metadata prompt: `TrackType: SFX, <source>, <action>, <room/mic>` | `steps`: `0` (auto = `8`); `cfg_scale`: `0` (auto = `1.0`, or `3–5` with `negative_prompt`) | — |
 | **HunyuanVideo-Foley XXL** | 48 kHz mono | Input `VIDEO` + optional guidance `prompt` | `steps`: `50` (`25–30` draft); `guidance`: `4.5`; `solver`: `euler`; `negative_prompt`: `"noisy, harsh, distorted, muffled, music"` | — |
+| **Mel-Band RoFormer** | 44.1 kHz stereo | Any music mix (`audio`) | Automatic 8s chunking + 2s crossfade (`primary` = vocals, `secondary` = instrumental) | — |
+| **DeepFilterNet v3** | 48 kHz | Noisy voiceover / dialogue (`audio`) | Automatic 48 kHz resampling (`primary` = clean speech, `secondary` = noise) | — |
+| **Whisper Large v3 Turbo** | Text + SRT + JSON | Voiceover / dialogue (`audio`) + optional brand `initial_prompt` | `max_chars_per_caption`: `24–28` (9:16 social) or `42` (16:9); `language`: `auto` or ISO code | — |
 
 > Tip: Leave `unload_after = true` so MLX releases unified Metal memory immediately after each generation before running video or other audio models.
 

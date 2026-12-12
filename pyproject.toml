@@ -1,9 +1,9 @@
 [project]
 name = "comfyui-mlx-audio"
-description = "Native Apple Silicon MLX voice cloning (Qwen3-TTS, VoxCPM 2, OmniVoice), MiniMax Music 3, MOSS-SoundEffect v2.0 / Stable Audio 3 SFX, HunyuanVideo-Foley XXL, and two-track audio mixing nodes for ComfyUI."
-version = "0.2.0"
+description = "Native Apple Silicon MLX voice cloning, music, SFX, video foley, stem separation, voice denoise, Whisper captions, and broadcast LUFS/ducking audio mix nodes for ComfyUI."
+version = "0.3.0"
 license = { file = "LICENSE" }
-dependencies = ["mlx-audio>=0.6.9", "soundfile"]
+dependencies = ["mlx-audio>=0.6.9", "soundfile", "pyloudnorm"]
 
 [project.urls]
 Repository = "https://github.com/ProjectAtlantis-dev/comfyui-mlx-audio"
