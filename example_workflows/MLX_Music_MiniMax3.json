@@ -1,0 +1,112 @@
+{
+  "id": "b6d9f1a0-7b21-4c9a-9e01-1a2b3c4d5e02",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MLXMusicGenerate",
+      "pos": [120, 120],
+      "size": [480, 460],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [1, 2]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MLXMusicGenerate"
+      },
+      "widgets_values": [
+        "MiniMax Music 3 (8-bit MLX)",
+        "Cinematic electronic synthwave track with warm analog pads, punchy drums, deep bassline, 118 BPM, crisp modern mix",
+        "[instrumental]",
+        30.0,
+        30,
+        42,
+        "fixed",
+        true,
+        ""
+      ]
+    },
+    {
+      "id": 2,
+      "type": "PreviewAudio",
+      "pos": [660, 140],
+      "size": [360, 90],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 1
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "PreviewAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 3,
+      "type": "SaveAudio",
+      "pos": [660, 280],
+      "size": [360, 110],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveAudio"
+      },
+      "widgets_values": [
+        "audio/MLX_MiniMax_Music3"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "MarkdownNote",
+      "pos": [660, 420],
+      "size": [380, 230],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "MiniMax Music 3 Best-Practice Guide",
+      "properties": {},
+      "widgets_values": [
+        "### MiniMax Music 3 (8-bit MLX, 44.1 kHz Stereo)\n- **Caption:** Specify genre, mood, instruments, vocal style, tempo (BPM), and mix feel.\n- **Lyrics:** Required — use `[instrumental]` for no vocals, or structure songs with `[Intro]`, `[Verse]`, `[Chorus]`, `[Bridge]`, `[Outro]`.\n- **Steps:** **25–30** for best audio fidelity (max 30); **12–16** for quick drafts.\n- **Duration:** `5s` to `360s` (start with `30s–60s` to iterate fast).\n- Keep `unload_after = true` to free ~14 GB Metal RAM after each track."
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "AUDIO"],
+    [2, 1, 0, 3, 0, "AUDIO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [40, 40]
+    }
+  },
+  "version": 0.4
+}
