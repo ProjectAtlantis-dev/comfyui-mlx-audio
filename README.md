@@ -42,6 +42,9 @@ Switchable dropdown for native Apple Metal TTS and zero-shot voice cloning:
 - **Commercial Auto-Ducking (`auto_duck_db`)**: sidechain-ducks Track B (music bed) automatically whenever Track A (voiceover) speaks (`-8` to `-12 dB` recommended, 30ms lookahead + smooth `duck_release_ms` swell-back).
 - **Broadcast Loudness Mastering (`master_lufs`)**: ITU-R BS.1770-4 integrated LUFS normalization (`-14 LUFS` YouTube/Social/Web, `-16 LUFS` Podcast/Mobile, `-24 LKFS` TV/Broadcast) with `-1.0 dBTP` soft true-peak ceiling.
 
+### `Audio Meme FX` (`MLXAudioFX`)
+- Comedic and creative audio presets with safe peak limiting (`<= 0.92`): **Bass Boost (Heavy)**, **Meme Deep-Fry (Safe Limited)**, **Dramatic Slowed + Reverb**, **Chipmunk / Helium**, **Demon / Deep Voice**, and **Phone / Radio Lo-Fi**.
+
 ## Best-Practice Settings by Model
 
 | Model | Output | Recommended Inputs | Key Settings | Ignored Settings |

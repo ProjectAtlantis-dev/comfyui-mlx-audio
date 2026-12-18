@@ -1,3 +1,4 @@
 mlx-audio>=0.6.9
 soundfile
 pyloudnorm
+scipy

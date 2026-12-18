@@ -1280,6 +1280,103 @@ class MLXAudioMix(IO.ComfyNode):
         return IO.NodeOutput({"waveform": mixed, "sample_rate": target_sr})
 
 
+class MLXAudioFX(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MLXAudioFX",
+            display_name="Audio Meme FX (Bass Boost / Deep-Fry / Reverb / Pitch)",
+            category="audio/mlx",
+            description="Comedic and creative audio effects with safe peak limiting: heavy bass boost, deep-fry clipping, slowed + reverb, chipmunk/demon pitch shift, and lo-fi radio.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Combo.Input(
+                    "preset",
+                    options=[
+                        "Bass Boost (Heavy)",
+                        "Meme Deep-Fry (Safe Limited)",
+                        "Dramatic Slowed + Reverb",
+                        "Chipmunk / Helium",
+                        "Demon / Deep Voice",
+                        "Phone / Radio Lo-Fi",
+                        "None (Passthrough)",
+                    ],
+                    default="Bass Boost (Heavy)",
+                ),
+                IO.Float.Input("intensity", default=0.75, min=0.0, max=1.0, step=0.05),
+            ],
+            outputs=[IO.Audio.Output()],
+        )
+
+    @classmethod
+    def execute(cls, audio: dict[str, Any], preset: str, intensity: float) -> IO.NodeOutput:
+        from scipy import signal
+
+        wav = audio["waveform"].to(torch.float32)
+        sr = int(audio["sample_rate"])
+        if preset == "None (Passthrough)" or intensity <= 0.0 or wav.shape[-1] == 0:
+            return IO.NodeOutput({"waveform": wav, "sample_rate": sr})
+
+        k = float(intensity)
+        np_wav = wav.detach().cpu().numpy().astype(np.float32)
+        out_batches = []
+        nyq = max(1.0, sr * 0.5)
+
+        for b in range(np_wav.shape[0]):
+            ch_list = []
+            for c in range(np_wav.shape[1]):
+                s = np_wav[b, c].copy()
+                if preset == "Bass Boost (Heavy)":
+                    sos = signal.butter(2, min(0.95, 160.0 / nyq), btype="lowpass", output="sos")
+                    low = signal.sosfilt(sos, s)
+                    s = np.tanh((s + low * (4.0 * k)) * (1.0 + 1.5 * k))
+                elif preset == "Meme Deep-Fry (Safe Limited)":
+                    sos = signal.butter(2, min(0.95, 220.0 / nyq), btype="lowpass", output="sos")
+                    low = signal.sosfilt(sos, s)
+                    drive = 1.0 + 18.0 * k
+                    s = np.tanh((s + low * (5.0 * k)) * drive) * 0.85
+                elif preset == "Dramatic Slowed + Reverb":
+                    factor = 1.0 + 0.28 * k
+                    new_len = max(1, int(round(s.shape[0] * factor)))
+                    idx = np.linspace(0, s.shape[0] - 1, new_len, dtype=np.float32)
+                    s = np.interp(idx, np.arange(s.shape[0], dtype=np.float32), s).astype(np.float32)
+                    # Multi-tap exponential hall reverb tail
+                    tail_s = int(round(sr * (0.4 + 0.8 * k)))
+                    padded = np.pad(s, (0, tail_s))
+                    wet = np.zeros_like(padded)
+                    for delay_ms, gain in [(43, 0.36), (89, 0.28), (151, 0.22), (241, 0.16), (367, 0.11)]:
+                        d = int(round(sr * delay_ms / 1000.0))
+                        if d < padded.shape[0]:
+                            wet[d:] += padded[:-d] * (gain * k)
+                    s = padded * (1.0 - 0.35 * k) + wet
+                elif preset == "Chipmunk / Helium":
+                    speed = 1.0 + 0.55 * k
+                    new_len = max(1, int(round(s.shape[0] / speed)))
+                    idx = np.linspace(0, s.shape[0] - 1, new_len, dtype=np.float32)
+                    s = np.interp(idx, np.arange(s.shape[0], dtype=np.float32), s).astype(np.float32)
+                elif preset == "Demon / Deep Voice":
+                    speed = 1.0 - 0.32 * k
+                    new_len = max(1, int(round(s.shape[0] / max(0.5, speed))))
+                    idx = np.linspace(0, s.shape[0] - 1, new_len, dtype=np.float32)
+                    s = np.interp(idx, np.arange(s.shape[0], dtype=np.float32), s).astype(np.float32)
+                    sos = signal.butter(2, min(0.95, 180.0 / nyq), btype="lowpass", output="sos")
+                    s = np.tanh(s + signal.sosfilt(sos, s) * (1.8 * k))
+                elif preset == "Phone / Radio Lo-Fi":
+                    lo = min(0.9, max(0.01, 320.0 / nyq))
+                    hi = min(0.95, max(lo + 0.05, 3200.0 / nyq))
+                    sos = signal.butter(3, [lo, hi], btype="bandpass", output="sos")
+                    s = np.tanh(signal.sosfilt(sos, s) * (1.0 + 3.0 * k))
+
+                peak = float(np.max(np.abs(s))) if s.size else 0.0
+                if peak > 0.92:
+                    s = s * (0.92 / peak)
+                ch_list.append(s.astype(np.float32))
+            out_batches.append(np.stack(ch_list, axis=0))
+
+        out_t = torch.from_numpy(np.stack(out_batches, axis=0)).to(device=wav.device, dtype=torch.float32)
+        return IO.NodeOutput({"waveform": out_t, "sample_rate": sr})
+
+
 class MLXAudioExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1291,6 +1388,7 @@ class MLXAudioExtension(ComfyExtension):
             MLXAudioSeparate,
             MLXTranscribe,
             MLXAudioMix,
+            MLXAudioFX,
         ]
 
 
