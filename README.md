@@ -45,6 +45,13 @@ Switchable dropdown for native Apple Metal TTS and zero-shot voice cloning:
 ### `Audio Meme FX` (`MLXAudioFX`)
 - Comedic and creative audio presets with safe peak limiting (`<= 0.92`): **Bass Boost (Heavy)**, **Meme Deep-Fry (Safe Limited)**, **Dramatic Slowed + Reverb**, **Chipmunk / Helium**, **Demon / Deep Voice**, and **Phone / Radio Lo-Fi**.
 
+### `Game Audio Seamless Loop & SFX Variations` (`MLXGameAudioLoopAndVariations`)
+- Equal-power tail-into-head crossfade + zero-crossing snap for **click-free seamless game loops** (BGM & ambient beds).
+- Batch-exports randomized pitch/EQ/gain **SFX `.wav` variations** (`1–12` variants) into `ComfyUI/output/game_audio/` so footsteps, hits, and impacts never sound repetitive.
+
+### `NPC Voice to ARKit / Oculus Lip-Sync Visemes` (`MLXLipSyncVisemes`)
+- Extracts per-frame **Oculus / Rhubarb viseme cues** and **ARKit mouth blendshapes** (`jawOpen`, `mouthFunnel`, `mouthPucker`, `mouthSmileLeft/Right`, `mouthClose`) from NPC voice audio (`30` or `60 fps`), exports engine-ready `.json`, and outputs a color-coded visual timeline preview.
+
 ## Best-Practice Settings by Model
 
 | Model | Output | Recommended Inputs | Key Settings | Ignored Settings |

@@ -1377,6 +1377,304 @@ class MLXAudioFX(IO.ComfyNode):
         return IO.NodeOutput({"waveform": out_t, "sample_rate": sr})
 
 
+class MLXGameAudioLoopAndVariations(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MLXGameAudioLoopAndVariations",
+            display_name="Game Audio Seamless Loop & SFX Variations",
+            category="audio/mlx",
+            description=(
+                "Builds click-free equal-power seamless audio loops (BGM / ambience) and optionally exports "
+                "randomized pitch/EQ/timbre SFX variations (.wav) so footsteps, hits, and spells never sound repetitive."
+            ),
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Boolean.Input("make_seamless_loop", default=True),
+                IO.Float.Input("crossfade_sec", default=0.5, min=0.02, max=4.0, step=0.02),
+                IO.Int.Input(
+                    "variation_count",
+                    default=4,
+                    min=0,
+                    max=12,
+                    step=1,
+                    tooltip="Number of randomized SFX .wav variants to export (0 = skip export).",
+                ),
+                IO.Float.Input("pitch_jitter_semitones", default=1.25, min=0.0, max=6.0, step=0.05),
+                IO.Float.Input("tone_jitter", default=0.25, min=0.0, max=1.0, step=0.05),
+                IO.Int.Input("seed", default=42, min=0, max=2**31 - 1, control_after_generate=True),
+                IO.String.Input("filename_prefix", default="game_audio/sfx"),
+            ],
+            outputs=[
+                IO.Audio.Output(display_name="looped_audio"),
+                IO.Audio.Output(display_name="variation_preview"),
+                IO.String.Output(display_name="exported_paths"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        audio: dict,
+        make_seamless_loop: bool,
+        crossfade_sec: float,
+        variation_count: int,
+        pitch_jitter_semitones: float,
+        tone_jitter: float,
+        seed: int,
+        filename_prefix: str,
+    ) -> IO.NodeOutput:
+        from scipy import signal
+
+        wav = audio["waveform"].to(torch.float32)
+        sr = int(audio["sample_rate"])
+        if wav.ndim == 2:
+            wav = wav.unsqueeze(0)
+        x = wav[0].detach().cpu().numpy().astype(np.float32)  # (C, T)
+        c, t = x.shape
+
+        # 1. Equal-power tail-into-head crossfade loop
+        if make_seamless_loop and t > 64:
+            xf = max(16, min(t // 3, int(round(float(crossfade_sec) * sr))))
+            body = x[:, :-xf].copy()
+            tail = x[:, -xf:]
+            theta = np.linspace(0.0, 0.5 * np.pi, xf, dtype=np.float32)[None, :]
+            fade_in = np.sin(theta)
+            fade_out = np.cos(theta)
+            body[:, :xf] = body[:, :xf] * fade_in + tail * fade_out
+            # Snap loop end to nearest zero-crossing on channel 0 within last 256 samples
+            search_n = min(256, body.shape[1] // 4)
+            if search_n > 4:
+                seg = body[0, -search_n:]
+                zc = np.where(np.diff(np.signbit(seg)))[0]
+                if zc.size > 0:
+                    cut = body.shape[1] - search_n + int(zc[-1]) + 1
+                    body = body[:, :cut]
+            looped = body
+        else:
+            looped = x.copy()
+
+        peak = float(np.max(np.abs(looped))) if looped.size else 0.0
+        if peak > 0.95:
+            looped = looped * (0.95 / peak)
+
+        # 2. Randomized SFX variations
+        rng = np.random.default_rng(int(seed))
+        nyq = max(1.0, sr * 0.5)
+        saved_paths: list[str] = []
+        preview_var = looped
+
+        if int(variation_count) > 0:
+            out_dir = folder_paths.get_output_directory()
+            full_folder, base, counter, _, _ = folder_paths.get_save_image_path(filename_prefix, out_dir)
+            os.makedirs(full_folder, exist_ok=True)
+            loop_path = os.path.join(full_folder, f"{base}_{counter:05d}_loop.wav")
+            sf.write(loop_path, looped.T, sr, subtype="PCM_16")
+            saved_paths.append(loop_path)
+
+            for v_idx in range(int(variation_count)):
+                semi = float(rng.uniform(-pitch_jitter_semitones, pitch_jitter_semitones))
+                ratio = 2.0 ** (semi / 12.0)
+                new_len = max(32, int(round(looped.shape[1] / ratio)))
+                idx_grid = np.linspace(0.0, looped.shape[1] - 1, new_len, dtype=np.float32)
+                src_grid = np.arange(looped.shape[1], dtype=np.float32)
+
+                ch_out = []
+                tilt = float(rng.uniform(-tone_jitter, tone_jitter))
+                cutoff = float(rng.uniform(900.0, 3500.0))
+                sos_lo = signal.butter(2, min(0.92, max(0.02, cutoff / nyq)), btype="lowpass", output="sos")
+                gain = float(10.0 ** (rng.uniform(-1.5, 1.5) / 20.0))
+                for ch in range(c):
+                    s = np.interp(idx_grid, src_grid, looped[ch]).astype(np.float32)
+                    if abs(tilt) > 1e-3:
+                        lo = signal.sosfilt(sos_lo, s)
+                        hi = s - lo
+                        s = lo * (1.0 - 0.35 * tilt) + hi * (1.0 + 0.35 * tilt)
+                    s = s * gain
+                    ch_out.append(s.astype(np.float32))
+                var_arr = np.stack(ch_out, axis=0)
+                v_peak = float(np.max(np.abs(var_arr))) if var_arr.size else 0.0
+                if v_peak > 0.95:
+                    var_arr = var_arr * (0.95 / v_peak)
+                var_path = os.path.join(full_folder, f"{base}_{counter:05d}_var{v_idx + 1:02d}.wav")
+                sf.write(var_path, var_arr.T, sr, subtype="PCM_16")
+                saved_paths.append(var_path)
+                if v_idx == 0:
+                    preview_var = var_arr
+
+        return IO.NodeOutput(
+            {"waveform": torch.from_numpy(looped).unsqueeze(0).to(wav.device), "sample_rate": sr},
+            {"waveform": torch.from_numpy(preview_var).unsqueeze(0).to(wav.device), "sample_rate": sr},
+            " | ".join(saved_paths),
+        )
+
+
+class MLXLipSyncVisemes(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MLXLipSyncVisemes",
+            display_name="NPC Voice to ARKit / Oculus Lip-Sync Visemes",
+            category="audio/mlx",
+            description=(
+                "Extracts per-frame Oculus/Rhubarb viseme cues and ARKit mouth blendshapes (jawOpen, mouthFunnel, "
+                "mouthPucker, mouthSmile, mouthClose) from NPC dialogue audio for Unreal, Unity, Godot, or Three.js."
+            ),
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Int.Input("fps", default=30, min=12, max=120, step=1),
+                IO.Float.Input("sensitivity", default=1.0, min=0.2, max=3.0, step=0.1),
+                IO.Float.Input("silence_threshold", default=0.04, min=0.005, max=0.25, step=0.005),
+                IO.Boolean.Input("save_json", default=True),
+                IO.String.Input("filename_prefix", default="game_audio/npc_lipsync"),
+                IO.String.Input("transcript", default="", multiline=True, optional=True),
+            ],
+            outputs=[
+                IO.String.Output(display_name="viseme_json"),
+                IO.String.Output(display_name="json_path"),
+                IO.Image.Output(display_name="timeline_preview"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        audio: dict,
+        fps: int,
+        sensitivity: float,
+        silence_threshold: float,
+        save_json: bool,
+        filename_prefix: str,
+        transcript: str = "",
+    ) -> IO.NodeOutput:
+        wav = audio["waveform"].to(torch.float32)
+        sr = int(audio["sample_rate"])
+        if wav.ndim == 2:
+            wav = wav.unsqueeze(0)
+        mono = wav[0].mean(dim=0).detach().cpu().numpy().astype(np.float32)
+        duration = float(mono.shape[0]) / max(1, sr)
+        n_frames = max(1, int(round(duration * int(fps))))
+        hop = max(1, int(round(sr / int(fps))))
+        win_len = max(256, min(2048, hop * 2))
+        hann = np.hanning(win_len).astype(np.float32)
+        freqs = np.fft.rfftfreq(win_len, d=1.0 / sr)
+
+        peak = float(np.max(np.abs(mono))) if mono.size else 1.0
+        norm = mono / max(peak, 1e-6)
+
+        frames_out = []
+        rhubarb_cues = []
+        prev_rms = 0.0
+        cur_cue = None
+
+        jaw_curve = np.zeros(n_frames, dtype=np.float32)
+        pucker_curve = np.zeros(n_frames, dtype=np.float32)
+        smile_curve = np.zeros(n_frames, dtype=np.float32)
+
+        for fi in range(n_frames):
+            center = int(round((fi + 0.5) * sr / int(fps)))
+            start = max(0, center - win_len // 2)
+            seg = norm[start : start + win_len]
+            if seg.shape[0] < win_len:
+                seg = np.pad(seg, (0, win_len - seg.shape[0]))
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            spec = np.abs(np.fft.rfft(seg * hann))
+            spec_sum = float(np.sum(spec)) + 1e-8
+
+            low_e = float(np.sum(spec[(freqs >= 80) & (freqs < 750)])) / spec_sum
+            mid_e = float(np.sum(spec[(freqs >= 750) & (freqs < 2600)])) / spec_sum
+            high_e = float(np.sum(spec[freqs >= 2600])) / spec_sum
+
+            energy = min(1.0, (rms / max(0.05, 0.35 / float(sensitivity))))
+            onset = rms - prev_rms
+            prev_rms = rms
+
+            if rms < float(silence_threshold):
+                viseme, rh = "sil", "X"
+                jaw, funnel, pucker, smile, close = 0.0, 0.0, 0.0, 0.0, 0.9
+            elif onset > 0.08 and low_e > 0.45:
+                viseme, rh = "PP", "A"
+                jaw, funnel, pucker, smile, close = 0.05, 0.0, 0.15, 0.0, 0.95
+            elif high_e > 0.36:
+                viseme, rh = "SS", "B"
+                jaw, funnel, pucker, smile, close = 0.12 * energy, 0.05, 0.05, 0.45 * energy, 0.25
+            elif low_e > 0.58 and mid_e < 0.25:
+                viseme, rh = "ou", "F"
+                jaw, funnel, pucker, smile, close = 0.32 * energy, 0.55 * energy, 0.85 * energy, 0.0, 0.0
+            elif mid_e > 0.40:
+                viseme, rh = "E", "C"
+                jaw, funnel, pucker, smile, close = 0.48 * energy, 0.12 * energy, 0.05, 0.65 * energy, 0.0
+            else:
+                viseme, rh = "aa", "D"
+                jaw, funnel, pucker, smile, close = 0.82 * energy, 0.28 * energy, 0.10, 0.15 * energy, 0.0
+
+            jaw_curve[fi] = jaw
+            pucker_curve[fi] = pucker
+            smile_curve[fi] = smile
+
+            t_sec = round(fi / float(fps), 4)
+            frames_out.append(
+                {
+                    "frame": fi,
+                    "t": t_sec,
+                    "viseme": viseme,
+                    "rhubarb": rh,
+                    "arkit": {
+                        "jawOpen": round(float(jaw), 4),
+                        "mouthFunnel": round(float(funnel), 4),
+                        "mouthPucker": round(float(pucker), 4),
+                        "mouthSmileLeft": round(float(smile), 4),
+                        "mouthSmileRight": round(float(smile), 4),
+                        "mouthClose": round(float(close), 4),
+                    },
+                }
+            )
+            if cur_cue is None or cur_cue["value"] != rh:
+                if cur_cue is not None:
+                    cur_cue["end"] = t_sec
+                    rhubarb_cues.append(cur_cue)
+                cur_cue = {"start": t_sec, "end": round(duration, 4), "value": rh}
+
+        if cur_cue is not None:
+            cur_cue["end"] = round(duration, 4)
+            rhubarb_cues.append(cur_cue)
+
+        payload = {
+            "fps": int(fps),
+            "duration_sec": round(duration, 4),
+            "frame_count": n_frames,
+            "transcript": transcript.strip(),
+            "rhubarb_cues": rhubarb_cues,
+            "frames": frames_out,
+        }
+        json_str = json.dumps(payload, indent=2)
+
+        saved_path = ""
+        if save_json:
+            out_dir = folder_paths.get_output_directory()
+            full_folder, base, counter, _, _ = folder_paths.get_save_image_path(filename_prefix, out_dir)
+            os.makedirs(full_folder, exist_ok=True)
+            saved_path = os.path.join(full_folder, f"{base}_{counter:05d}.json")
+            with open(saved_path, "w", encoding="utf-8") as f:
+                f.write(json_str)
+
+        # Render compact 512x160 blendshape timeline preview
+        pw, ph = 512, 160
+        canvas = np.full((ph, pw, 3), 0.08, dtype=np.float32)
+        xs = np.linspace(0, n_frames - 1, pw)
+        for curve, col in (
+            (jaw_curve, np.array([0.95, 0.35, 0.25], dtype=np.float32)),
+            (pucker_curve, np.array([0.25, 0.70, 0.95], dtype=np.float32)),
+            (smile_curve, np.array([0.30, 0.90, 0.45], dtype=np.float32)),
+        ):
+            ys = np.interp(xs, np.arange(n_frames), curve)
+            for xi in range(pw):
+                y0 = int(round((1.0 - np.clip(ys[xi], 0.0, 1.0)) * (ph - 16))) + 8
+                canvas[max(0, y0 - 1) : min(ph, y0 + 2), xi] = col
+
+        return IO.NodeOutput(json_str, saved_path, torch.from_numpy(canvas).unsqueeze(0))
+
+
 class MLXAudioExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1389,6 +1687,8 @@ class MLXAudioExtension(ComfyExtension):
             MLXTranscribe,
             MLXAudioMix,
             MLXAudioFX,
+            MLXGameAudioLoopAndVariations,
+            MLXLipSyncVisemes,
         ]
 
 
